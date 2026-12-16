@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+import sys, os, re, subprocess, tempfile
+from PIL import Image
+from brother_ql.conversion import convert
+from brother_ql.raster import BrotherQLRaster
+from brother_ql.devicedependent import label_type_specs, DIE_CUT_LABEL, ROUND_DIE_CUT_LABEL
+
+# ==============================================================================
+# QUICK CONFIGURATION (All dimensions in millimeters at 300 DPI)
+# ==============================================================================
+DPI = 300
+
+# Physical cutter margin cropped from both ends of CONTINUOUS rolls only (mm).
+END_CUT_MARGIN_MM = 2.8
+
+# Fine-tune physical printhead placement across 12mm tape width (mm).
+TAPE_12MM_SHIFT_MM = 0.0
+
+# Tolerance (in pixels at 300 DPI) when matching incoming PDF size to die-cut DK labels
+DIECUT_MATCH_TOLERANCE_PX = 15
+# ==============================================================================
+
+PX_PER_MM = DPI / 25.4
+def mm_to_px(mm):
+    return int(round(mm * PX_PER_MM))
+
+def find_diecut_label(w, h):
+    """Match (w, h) in pixels at 300 DPI to a Brother die-cut DK label ID, or None."""
+    best_id = None
+    best_dist = DIECUT_MATCH_TOLERANCE_PX * 2
+    for lid, spec in label_type_specs.items():
+        if spec['kind'] not in (DIE_CUT_LABEL, ROUND_DIE_CUT_LABEL):
+            continue
+        pw, ph = spec['dots_printable']
+        # Compare against physical tape size (mm -> px) AND printable px
+        tw_px = mm_to_px(spec['tape_size'][0])
+        th_px = mm_to_px(spec['tape_size'][1])
+        for target_w, target_h in ((pw, ph), (tw_px, th_px)):
+            dw = abs(w - target_w)
+            dh = abs(h - target_h)
+            if dw <= DIECUT_MATCH_TOLERANCE_PX and dh <= DIECUT_MATCH_TOLERANCE_PX:
+                if (dw + dh) < best_dist:
+                    best_dist = dw + dh
+                    best_id = lid
+    return best_id
+
+options = sys.argv[5] if len(sys.argv) >= 6 else ""
+pdf_path = sys.argv[6] if len(sys.argv) >= 7 else None
+
+explicit_rotate = None
+m = re.search(r'orientation-requested=(\d+)', options)
+if m:
+    code = int(m.group(1))
+    if code == 4:
+        explicit_rotate = 90
+    elif code == 5:
+        explicit_rotate = 270
+    elif code == 6:
+        explicit_rotate = 180
+    elif code == 3:
+        explicit_rotate = 0
+elif re.search(r'\blandscape\b', options):
+    explicit_rotate = 90
+
+with tempfile.TemporaryDirectory() as tmpdir:
+    if not pdf_path:
+        pdf_path = os.path.join(tmpdir, "input.pdf")
+        with open(pdf_path, "wb") as f:
+            f.write(sys.stdin.buffer.read())
+
+    prefix = os.path.join(tmpdir, "page")
+    subprocess.run(["pdftoppm", "-png", "-r", str(DPI), pdf_path, prefix], check=True)
+
+    pages = sorted(f for f in os.listdir(tmpdir) if f.startswith("page-") and f.endswith(".png"))
+    for page_file in pages:
+        im = Image.open(os.path.join(tmpdir, page_file)).convert("RGB")
+        w, h = im.size
+
+        # 1. Rotate landscape pages (except wide die-cut labels like 52x29 / 62x29 where width > height natively)
+        if explicit_rotate is not None:
+            if explicit_rotate != 0:
+                im = im.rotate(explicit_rotate, expand=True)
+        elif w > h and h <= 750 and not find_diecut_label(w, h):
+            im = im.rotate(90, expand=True)
+
+        w, h = im.size
+
+        # 2. Check if dimensions match a pre-sized (die-cut) DK label first
+        diecut_id = find_diecut_label(w, h)
+
+        if diecut_id:
+            label = diecut_id
+            target_w, target_h = label_type_specs[label]['dots_printable']
+
+            # Center-crop or center-pad to exact (target_w, target_h) without scaling
+            canvas = Image.new("RGB", (target_w, target_h), (255, 255, 255))
+            src_x = max(0, (w - target_w) // 2)
+            src_y = max(0, (h - target_h) // 2)
+            crop_w = min(w, target_w)
+            crop_h = min(h, target_h)
+            cropped = im.crop((src_x, src_y, src_x + crop_w, src_y + crop_h))
+            dst_x = max(0, (target_w - crop_w) // 2)
+            dst_y = max(0, (target_h - crop_h) // 2)
+            canvas.paste(cropped, (dst_x, dst_y))
+            im = canvas
+        else:
+            # 3. Continuous (endless) roll detection
+            if w <= 165:          # 12mm -> 106 printable px
+                label = "12"
+            elif w <= 260:        # 18mm -> 234 printable px
+                label = "18"
+            elif w <= 380:        # 29mm -> 306 printable px
+                label = "29"
+            elif w <= 490:        # 38mm -> 413 printable px
+                label = "38"
+            elif w <= 610:        # 50mm -> 554 printable px
+                label = "50"
+            else:                 # 62mm -> 696 printable px
+                label = "62"
+
+            target_w = label_type_specs[label]['dots_printable'][0]
+
+            if label == "12" and TAPE_12MM_SHIFT_MM != 0.0:
+                base_margin = label_type_specs["12"]['right_margin_dots']
+                label_type_specs["12"]['right_margin_dots'] = max(0, base_margin + mm_to_px(TAPE_12MM_SHIFT_MM))
+
+            if w > target_w:
+                left = (w - target_w) // 2
+                right = left + target_w
+            else:
+                left, right = 0, w
+
+            cut_px = mm_to_px(END_CUT_MARGIN_MM)
+            top = cut_px if h > (cut_px * 2 + 20) else 0
+            bottom = (h - cut_px) if top > 0 else h
+
+            im = im.crop((left, top, right, bottom))
+
+        qlr = BrotherQLRaster("QL-570")
+        qlr.exception_on_warning = True
+        instructions = convert(qlr=qlr, images=[im], label=label, rotate=0, cut=True, dither=False, compress=False)
+        sys.stdout.buffer.write(instructions)
+        sys.stdout.buffer.flush()
